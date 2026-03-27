@@ -6,7 +6,7 @@ refer to ove (https://github.com/TeselaGen/tg-oss/tree/master/packages/ove)
 
 Immigrated by [ove-vscode](https://github.com/sanekun/ove-vscode) with Claude.
 
-<!-- ![ove-obsidian](assets/ove-obsidian.png) -->
+![ove-obsidian](ove-obsidian.png)
 
 ## Installation
 
