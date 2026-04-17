@@ -144,7 +144,7 @@ class OveView extends FileView {
       const css = await this.readAsset("ove.css");
       const style = document.createElement("style");
       style.id = "ove-stylesheet";
-      style.textContent = css;
+      style.textContent = `@layer ove { ${css} }`;
       document.head.appendChild(style);
     }
   }
