@@ -50,6 +50,7 @@ var OveView = class extends import_obsidian.FileView {
     super(leaf);
     this.editor = null;
     this.scriptLoadPromise = null;
+    this.snapgeneRawBlocks = null;
     this.plugin = plugin;
   }
   getViewType() {
@@ -67,6 +68,7 @@ var OveView = class extends import_obsidian.FileView {
   async onLoadFile(file) {
     this.contentEl.empty();
     this.editor = null;
+    this.snapgeneRawBlocks = null;
     try {
       await this.ensureScriptsLoaded();
     } catch (e) {
@@ -88,6 +90,7 @@ var OveView = class extends import_obsidian.FileView {
     this.contentEl.empty();
     this.contentEl.style.cssText = "";
     this.editor = null;
+    this.snapgeneRawBlocks = null;
     document.getElementById("ove-stylesheet")?.remove();
   }
   async ensureScriptsLoaded() {
@@ -118,12 +121,12 @@ var OveView = class extends import_obsidian.FileView {
   }
   async injectScripts() {
     if (!document.getElementById("ove-bioparser-script")) {
-      const js = await this.readAsset("bioparser.umd.js");
+      const js = await this.readAsset("bioparser2.umd.js");
       const script = document.createElement("script");
       script.id = "ove-bioparser-script";
       script.textContent = `(function(module,exports,require){${js}})(undefined,undefined,undefined);`;
       document.head.appendChild(script);
-      if (!window.bioParsers) throw new Error("bioparser.umd.js did not define window.bioParsers");
+      if (!window.bioParsers) throw new Error("bioparser2.umd.js did not define window.bioParsers");
     }
     if (!document.getElementById("ove-umd-script")) {
       const js = await this.readAsset("index.umd.js");
@@ -151,7 +154,12 @@ var OveView = class extends import_obsidian.FileView {
           new Uint8Array(buffer),
           { fileName: file.basename }
         );
-        return result[0]?.parsedSequence ?? null;
+        const parsed = result[0]?.parsedSequence ?? null;
+        if (parsed) {
+          this.snapgeneRawBlocks = parsed._snapgeneRawBlocks ?? null;
+          delete parsed._snapgeneRawBlocks;
+        }
+        return parsed;
       }
     } catch (e) {
       console.error("OVE: parse error", e);
@@ -179,13 +187,11 @@ var OveView = class extends import_obsidian.FileView {
   renderEditor(sequenceData, ext) {
     this.contentEl.empty();
     this.contentEl.style.cssText = "display:flex;flex-direction:column;height:100%;padding:0;overflow:hidden;";
-    if (ext !== "dna") {
-      const btn = this.contentEl.createEl("button", {
-        text: "Save",
-        cls: "ove-save-button"
-      });
-      btn.addEventListener("click", () => this.saveFile(ext));
-    }
+    const btn = this.contentEl.createEl("button", {
+      text: "Save",
+      cls: "ove-save-button"
+    });
+    btn.addEventListener("click", () => this.saveFile(ext));
     const container = this.contentEl.createDiv({ cls: "ove-container" });
     container.style.cssText = "flex:1;min-height:0;overflow:hidden;background-color:white;";
     this.editor = window.createVectorEditor(container, {
@@ -201,16 +207,23 @@ var OveView = class extends import_obsidian.FileView {
   async saveFile(ext) {
     if (!this.editor || !this.file) return;
     const sequenceData = this.editor.getState()["sequenceData"];
-    let content;
-    if (ext === "gb" || ext === "gbk") {
-      content = window.bioParsers.jsonToGenbank(sequenceData);
-    } else if (ext === "fasta" || ext === "fa") {
-      content = window.bioParsers.jsonToFasta(sequenceData);
-    } else {
-      return;
+    try {
+      if (ext === "dna") {
+        const dataWithBlocks = Object.assign({}, sequenceData, { _snapgeneRawBlocks: this.snapgeneRawBlocks });
+        const bytes = window.bioParsers.jsonToSnapgene(dataWithBlocks);
+        await this.app.vault.modifyBinary(this.file, bytes);
+      } else if (ext === "gb" || ext === "gbk") {
+        const content = window.bioParsers.jsonToGenbank(sequenceData);
+        await this.app.vault.modify(this.file, content);
+      } else if (ext === "fasta" || ext === "fa") {
+        const content = window.bioParsers.jsonToFasta(sequenceData);
+        await this.app.vault.modify(this.file, content);
+      }
+      new import_obsidian.Notice(`Saved: ${this.file.name}`);
+    } catch (e) {
+      console.error("OVE: save error", e);
+      new import_obsidian.Notice(`Save failed: ${e.message}`);
     }
-    await this.app.vault.modify(this.file, content);
-    new import_obsidian.Notice("Saved!");
   }
 };
 var OveSettingTab = class extends import_obsidian.PluginSettingTab {

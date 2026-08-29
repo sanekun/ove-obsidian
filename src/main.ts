@@ -10,7 +10,7 @@ const DEFAULT_SETTINGS: OveSettings = {
   viewType: "sequence",
 };
 
-// Globals injected by bioparser.umd.js and index.umd.js
+// Globals injected by bioparser2.umd.js and index.umd.js
 declare global {
   interface Window {
     createVectorEditor: (node: HTMLElement | string, options: object) => OveEditor;
@@ -20,17 +20,18 @@ declare global {
       snapgeneToJson: (buffer: Uint8Array, options: { fileName: string }) => Promise<ParseResult[]>;
       jsonToGenbank: (json: object) => string;
       jsonToFasta: (json: object) => string;
+      jsonToSnapgene: (json: object) => Uint8Array;
     };
   }
 }
 
 interface ParseResult {
-  parsedSequence: object;
+  parsedSequence: Record<string, unknown>;
 }
 
 interface OveEditor {
   updateEditor: (options: object) => void;
-  getState: () => { sequenceData: object };
+  getState: () => { sequenceData: Record<string, unknown> };
 }
 
 export default class OvePlugin extends Plugin {
@@ -63,6 +64,7 @@ class OveView extends FileView {
   plugin: OvePlugin;
   private editor: OveEditor | null = null;
   private scriptLoadPromise: Promise<void> | null = null;
+  private snapgeneRawBlocks: Record<number, Uint8Array> | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: OvePlugin) {
     super(leaf);
@@ -88,6 +90,7 @@ class OveView extends FileView {
   async onLoadFile(file: TFile): Promise<void> {
     this.contentEl.empty();
     this.editor = null;
+    this.snapgeneRawBlocks = null;
 
     try {
       await this.ensureScriptsLoaded();
@@ -114,11 +117,11 @@ class OveView extends FileView {
     this.contentEl.empty();
     this.contentEl.style.cssText = "";
     this.editor = null;
+    this.snapgeneRawBlocks = null;
     document.getElementById("ove-stylesheet")?.remove();
   }
 
   private async ensureScriptsLoaded(): Promise<void> {
-    // Check if already injected into this document
     if (document.getElementById("ove-bioparser-script") && document.getElementById("ove-umd-script")) {
       return;
     }
@@ -151,15 +154,14 @@ class OveView extends FileView {
 
   private async injectScripts(): Promise<void> {
     // Inject scripts as inline content, masking module/exports/require so the UMD
-    // bundle skips the CommonJS path (which tries require('dom4')) and falls back to
-    // assigning globals on window.
+    // bundle skips the CommonJS path and falls back to assigning globals on window.
     if (!document.getElementById("ove-bioparser-script")) {
-      const js = await this.readAsset("bioparser.umd.js");
+      const js = await this.readAsset("bioparser2.umd.js");
       const script = document.createElement("script");
       script.id = "ove-bioparser-script";
       script.textContent = `(function(module,exports,require){${js}})(undefined,undefined,undefined);`;
       document.head.appendChild(script);
-      if (!window.bioParsers) throw new Error("bioparser.umd.js did not define window.bioParsers");
+      if (!window.bioParsers) throw new Error("bioparser2.umd.js did not define window.bioParsers");
     }
 
     if (!document.getElementById("ove-umd-script")) {
@@ -172,7 +174,7 @@ class OveView extends FileView {
     }
   }
 
-  private async parseFile(file: TFile): Promise<object | null> {
+  private async parseFile(file: TFile): Promise<Record<string, unknown> | null> {
     const ext = file.extension.toLowerCase();
     try {
       if (ext === "gb" || ext === "gbk") {
@@ -189,7 +191,12 @@ class OveView extends FileView {
           new Uint8Array(buffer),
           { fileName: file.basename }
         );
-        return result[0]?.parsedSequence ?? null;
+        const parsed = result[0]?.parsedSequence ?? null;
+        if (parsed) {
+          this.snapgeneRawBlocks = parsed._snapgeneRawBlocks as Record<number, Uint8Array> ?? null;
+          delete parsed._snapgeneRawBlocks;
+        }
+        return parsed;
       }
     } catch (e) {
       console.error("OVE: parse error", e);
@@ -216,22 +223,17 @@ class OveView extends FileView {
     ];
   }
 
-  private renderEditor(sequenceData: object, ext: string): void {
+  private renderEditor(sequenceData: Record<string, unknown>, ext: string): void {
     this.contentEl.empty();
 
-    // Make contentEl a flex column that fills the leaf with no padding
     this.contentEl.style.cssText = "display:flex;flex-direction:column;height:100%;padding:0;overflow:hidden;";
 
-    // Save button (not for .dna — binary format, no write-back support)
-    if (ext !== "dna") {
-      const btn = this.contentEl.createEl("button", {
-        text: "Save",
-        cls: "ove-save-button",
-      });
-      btn.addEventListener("click", () => this.saveFile(ext));
-    }
+    const btn = this.contentEl.createEl("button", {
+      text: "Save",
+      cls: "ove-save-button",
+    });
+    btn.addEventListener("click", () => this.saveFile(ext));
 
-    // Container grows to fill all remaining height
     const container = this.contentEl.createDiv({ cls: "ove-container" });
     container.style.cssText = "flex:1;min-height:0;overflow:hidden;background-color:white;";
 
@@ -251,18 +253,24 @@ class OveView extends FileView {
     if (!this.editor || !this.file) return;
 
     const sequenceData = this.editor.getState()["sequenceData"];
-    let content: string;
 
-    if (ext === "gb" || ext === "gbk") {
-      content = window.bioParsers.jsonToGenbank(sequenceData);
-    } else if (ext === "fasta" || ext === "fa") {
-      content = window.bioParsers.jsonToFasta(sequenceData);
-    } else {
-      return;
+    try {
+      if (ext === "dna") {
+        const dataWithBlocks = Object.assign({}, sequenceData, { _snapgeneRawBlocks: this.snapgeneRawBlocks });
+        const bytes = window.bioParsers.jsonToSnapgene(dataWithBlocks);
+        await this.app.vault.modifyBinary(this.file, bytes);
+      } else if (ext === "gb" || ext === "gbk") {
+        const content = window.bioParsers.jsonToGenbank(sequenceData);
+        await this.app.vault.modify(this.file, content);
+      } else if (ext === "fasta" || ext === "fa") {
+        const content = window.bioParsers.jsonToFasta(sequenceData);
+        await this.app.vault.modify(this.file, content);
+      }
+      new Notice(`Saved: ${this.file.name}`);
+    } catch (e) {
+      console.error("OVE: save error", e);
+      new Notice(`Save failed: ${(e as Error).message}`);
     }
-
-    await this.app.vault.modify(this.file, content);
-    new Notice("Saved!");
   }
 }
 
