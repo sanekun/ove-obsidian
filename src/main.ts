@@ -18,12 +18,28 @@ const VIEW_TYPE_OVE = "ove-dna-view";
 const VIEW_TYPE_OVE_MULTI = "ove-multi-view";
 const SUPPORTED_EXTENSIONS = ["dna", "gb", "gbk", "fasta", "fa"];
 
+interface OveDefaultViewOptions {
+  readOnly: boolean;
+  showCutSites: boolean;
+  showFeatures: boolean;
+  showPrimers: boolean;
+  showParts: boolean;
+}
+
 interface OveSettings {
   viewType: "sequence" | "circular" | "split";
+  defaultViewOptions: OveDefaultViewOptions;
 }
 
 const DEFAULT_SETTINGS: OveSettings = {
   viewType: "sequence",
+  defaultViewOptions: {
+    readOnly: true,
+    showCutSites: false,
+    showFeatures: true,
+    showPrimers: false,
+    showParts: false,
+  },
 };
 
 // Globals injected by bioparser2.umd.js and index.umd.js
@@ -48,7 +64,11 @@ interface ParseResult {
 
 interface OveEditor {
   updateEditor: (options: object) => void;
-  getState: () => { sequenceData: Record<string, unknown> };
+  getState: () => {
+    sequenceData: Record<string, unknown>;
+    readOnly?: boolean;
+    annotationVisibility?: Record<string, boolean>;
+  };
   close: () => void;
 }
 
@@ -100,11 +120,29 @@ export default class OvePlugin extends Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const data = (await this.loadData()) || {};
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, data, {
+      defaultViewOptions: Object.assign({}, DEFAULT_SETTINGS.defaultViewOptions, data.defaultViewOptions),
+    });
   }
 
   async saveSettings() {
     await this.saveData(this.settings);
+  }
+
+  // Fixes OVE's own hardcoded default: its per-editor `readOnly` redux state defaults
+  // to `true` regardless of `withPreviewMode`, so it must be set explicitly here.
+  buildDefaultEditorOptions(): { readOnly: boolean; annotationVisibility: Record<string, boolean> } {
+    const o = this.settings.defaultViewOptions;
+    return {
+      readOnly: o.readOnly,
+      annotationVisibility: {
+        cutsites: o.showCutSites,
+        features: o.showFeatures,
+        primers: o.showPrimers,
+        parts: o.showParts,
+      },
+    };
   }
 
   // --- Shared script/style loading, used by both OveView and OveMultiView ---
@@ -288,16 +326,22 @@ class OveView extends FileView {
     btn.addEventListener("click", () => this.saveFile(ext));
 
     const container = this.contentEl.createDiv({ cls: "ove-container" });
-    container.style.cssText = "flex:1;min-height:0;overflow:hidden;background-color:white;";
+    container.style.cssText = "flex:1;min-height:0;overflow:hidden;";
+
+    const defaultEditorOptions = this.plugin.buildDefaultEditorOptions();
 
     this.editor = window.createVectorEditor(container, {
       withPreviewMode: false,
       editorName: "ove-obsidian-editor",
       showMenuBar: true,
+      readOnly: defaultEditorOptions.readOnly,
+      annotationVisibility: defaultEditorOptions.annotationVisibility,
     });
 
     this.editor.updateEditor({
       sequenceData,
+      readOnly: defaultEditorOptions.readOnly,
+      annotationVisibility: defaultEditorOptions.annotationVisibility,
       panelsShown: this.buildPanelsConfig(this.plugin.settings.viewType),
     });
   }
@@ -389,12 +433,13 @@ function smithWaterman(
 // command, and files are added to it explicitly with the "+" button.
 
 interface MultiViewTab {
-  file: TFile;
+  file: TFile | null; // null for a blank tab created via "+" (not backed by a vault file)
   name: string;
   sequenceData: Record<string, unknown>;
   pane: HTMLElement;
   vectorEditorNode: HTMLElement;
   tabBtn: HTMLElement;
+  closeBtn: HTMLElement;
   editor: OveEditor | null;
   resizeObserver: ResizeObserver | null;
   lastHeight: number;
@@ -459,14 +504,16 @@ class AddQueryModal extends Modal {
 class OveMultiView extends ItemView {
   plugin: OvePlugin;
   private tabs: MultiViewTab[] = [];
-  private currentActiveIndex = -1;
+  private currentActiveTab: MultiViewTab | null = null;
   private nextEditorId = 0;
+  private blankTabCounter = 0;
   private alignment: OveAlignmentEditor | null = null;
   private alignmentId: string;
   private tabBarEl!: HTMLElement;
   private panesEl!: HTMLElement;
   private alignmentViewEl!: HTMLElement;
   private alignmentVisible = true;
+  private emptyStateEl: HTMLElement | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: OvePlugin) {
     super(leaf);
@@ -522,30 +569,33 @@ class OveMultiView extends ItemView {
     this.tabBarEl = tabBarRow.createDiv();
     this.tabBarEl.style.cssText = "display:flex;gap:4px;flex:1;overflow-x:auto;";
 
-    const addTabBtn = tabBarRow.createEl("button", { text: "+" });
-    addTabBtn.setAttr("aria-label", "Add sequence file as a tab");
-    addTabBtn.addEventListener("click", () => this.promptAddFile());
-
-    const controlsRow = this.contentEl.createDiv();
-    controlsRow.style.cssText = "display:flex;gap:6px;padding:4px 6px;flex-shrink:0;";
-
-    const addQueryBtn = controlsRow.createEl("button", { text: "Add Query Sequence" });
+    const addQueryBtn = tabBarRow.createEl("button", { text: "Add Query", cls: "ove-toolbar-btn" });
     addQueryBtn.addEventListener("click", () => {
       new AddQueryModal(this.app, (name, seq) => this.handleQuerySubmitted(name, seq)).open();
     });
 
-    const toggleBtn = controlsRow.createEl("button", { text: "Hide Alignment Viewer" });
+    const toggleBtn = tabBarRow.createEl("button", { text: "Alignment", cls: "ove-toolbar-btn active" });
     toggleBtn.addEventListener("click", () => {
       this.alignmentVisible = !this.alignmentVisible;
       this.alignmentViewEl.style.display = this.alignmentVisible ? "" : "none";
-      toggleBtn.setText(this.alignmentVisible ? "Hide Alignment Viewer" : "Show Alignment Viewer");
+      toggleBtn.toggleClass("active", this.alignmentVisible);
     });
+
+    tabBarRow.createDiv({ cls: "ove-toolbar-divider" });
+
+    const addBlankTabBtn = tabBarRow.createEl("button", { text: "+", cls: "ove-toolbar-btn" });
+    addBlankTabBtn.setAttr("aria-label", "Add empty tab");
+    addBlankTabBtn.addEventListener("click", () => this.addBlankTab());
+
+    const addFileTabBtn = tabBarRow.createEl("button", { text: "Open File...", cls: "ove-toolbar-btn" });
+    addFileTabBtn.setAttr("aria-label", "Open sequence file as a tab");
+    addFileTabBtn.addEventListener("click", () => this.promptAddFile());
 
     this.panesEl = this.contentEl.createDiv();
     this.panesEl.style.cssText = "position:relative;flex:1;min-height:0;";
 
-    this.alignmentViewEl = this.contentEl.createDiv();
-    this.alignmentViewEl.style.cssText = "width:100%;height:35vh;flex-shrink:0;border-top:2px solid var(--background-modifier-border);background-color:white;";
+    this.alignmentViewEl = this.contentEl.createDiv({ cls: "ove-multiview-editor-surface" });
+    this.alignmentViewEl.style.cssText = "width:100%;height:35vh;flex-shrink:0;border-top:2px solid var(--background-modifier-border);";
 
     try {
       this.alignment = window.createAlignmentView(this.alignmentViewEl, { id: this.alignmentId });
@@ -554,12 +604,15 @@ class OveMultiView extends ItemView {
       new Notice("OVE: Failed to create alignment viewer — check the console");
     }
 
-    const emptyState = this.tabBarEl.createEl("span", {
-      text: "No sequences open — click + to add one",
+    this.showEmptyState();
+  }
+
+  private showEmptyState(): void {
+    if (this.emptyStateEl) return;
+    this.emptyStateEl = this.tabBarEl.createEl("span", {
+      text: 'No sequences open — click + for a blank tab or "Open File..." to load one',
       attr: { style: "color:var(--text-muted);padding:4px 8px;" },
     });
-    this.tabBarEl.dataset.emptyStateHook = "true";
-    (this as any)._emptyState = emptyState;
   }
 
   private promptAddFile(): void {
@@ -569,49 +622,92 @@ class OveMultiView extends ItemView {
         new Notice(`OVE: Failed to parse ${file.name}`);
         return;
       }
-      this.addTab(file, parsed.sequenceData);
+      this.addTab(file.name, parsed.sequenceData, file);
     }).open();
   }
 
-  private addTab(file: TFile, sequenceData: Record<string, unknown>): void {
-    (this as any)._emptyState?.remove();
+  private addBlankTab(): void {
+    this.blankTabCounter++;
+    const name = `Untitled-${this.blankTabCounter}`;
+    this.addTab(name, { sequence: "", circular: false, name }, null);
+  }
 
-    const index = this.tabs.length;
-    const tabBtn = this.tabBarEl.createEl("button", { text: file.name });
-    tabBtn.addEventListener("click", () => this.activateTab(index));
+  private addTab(name: string, sequenceData: Record<string, unknown>, file: TFile | null): void {
+    this.emptyStateEl?.remove();
+    this.emptyStateEl = null;
+
+    const tabBtn = this.tabBarEl.createEl("button", { cls: "ove-tab-btn" });
+    tabBtn.createSpan({ text: name, cls: "ove-tab-label" });
+    const closeBtn = tabBtn.createSpan({ text: "×", cls: "ove-tab-close", attr: { "aria-label": "Close tab" } });
 
     const pane = this.panesEl.createDiv();
     pane.style.cssText = "position:absolute;inset:0;display:none;flex-direction:column;";
 
-    const vectorEditorNode = pane.createDiv();
-    vectorEditorNode.style.cssText = "width:100%;flex:1;min-height:0;background-color:white;";
+    const vectorEditorNode = pane.createDiv({ cls: "ove-multiview-editor-surface" });
+    vectorEditorNode.style.cssText = "width:100%;flex:1;min-height:0;";
 
     const tab: MultiViewTab = {
       file,
-      name: file.name,
+      name,
       sequenceData,
       pane,
       vectorEditorNode,
       tabBtn,
+      closeBtn,
       editor: null,
       resizeObserver: null,
       lastHeight: 0,
     };
-    this.tabs.push(tab);
-    this.activateTab(index);
-  }
 
-  private activateTab(index: number): void {
-    this.currentActiveIndex = index;
-    this.tabs.forEach((t, i) => {
-      const active = i === index;
-      t.pane.style.display = active ? "flex" : "none";
-      t.tabBtn.style.fontWeight = active ? "600" : "400";
+    tabBtn.addEventListener("click", (e) => {
+      if (e.target === closeBtn) return;
+      this.activateTab(tab);
+    });
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.closeTab(tab);
     });
 
-    const tab = this.tabs[index];
+    this.tabs.push(tab);
+    this.activateTab(tab);
+  }
+
+  private closeTab(tab: MultiViewTab): void {
+    const idx = this.tabs.indexOf(tab);
+    if (idx === -1) return;
+
+    tab.resizeObserver?.disconnect();
+    try {
+      tab.editor?.close();
+    } catch {
+      // ignore -- node may already be gone
+    }
+    tab.pane.remove();
+    tab.tabBtn.remove();
+    this.tabs.splice(idx, 1);
+
+    if (this.currentActiveTab === tab) {
+      this.currentActiveTab = null;
+      if (this.tabs.length > 0) {
+        this.activateTab(this.tabs[Math.min(idx, this.tabs.length - 1)]);
+      }
+    }
+
+    if (this.tabs.length === 0) {
+      this.showEmptyState();
+    }
+  }
+
+  private activateTab(tab: MultiViewTab): void {
+    this.currentActiveTab = tab;
+    this.tabs.forEach((t) => {
+      const active = t === tab;
+      t.pane.style.display = active ? "flex" : "none";
+      t.tabBtn.toggleClass("active-tab", active);
+    });
+
     if (!tab.editor) {
-      this.mountEditor(tab, index);
+      this.mountEditor(tab);
     }
   }
 
@@ -624,19 +720,24 @@ class OveMultiView extends ItemView {
   // to be handled by fully closing (unmount + remove) and re-creating with the new
   // height. Sequence content itself lives in the shared redux store keyed by
   // editorName, so it survives the remount.
-  private mountEditor(tab: MultiViewTab, index: number, height?: number): void {
+  private mountEditor(tab: MultiViewTab, height?: number): void {
     const h = height ?? tab.vectorEditorNode.clientHeight;
-    const editorName = `ove-multi-${this.nextEditorId++}-${index}`;
+    const editorName = `ove-multi-${this.nextEditorId++}`;
+    const defaultEditorOptions = this.plugin.buildDefaultEditorOptions();
     try {
       tab.editor = window.createVectorEditor(tab.vectorEditorNode, {
         withPreviewMode: false,
         editorName,
         showMenuBar: true,
+        readOnly: defaultEditorOptions.readOnly,
+        annotationVisibility: defaultEditorOptions.annotationVisibility,
         height: h,
       });
       tab.editor.updateEditor({
         sequenceData: tab.sequenceData,
         panelsShown: [[{ id: "sequence", name: "Sequence Map", active: true }]],
+        readOnly: defaultEditorOptions.readOnly,
+        annotationVisibility: defaultEditorOptions.annotationVisibility,
         height: h,
       });
       tab.lastHeight = h;
@@ -645,7 +746,7 @@ class OveMultiView extends ItemView {
         const ro = new ResizeObserver(() => {
           const newH = tab.vectorEditorNode.clientHeight;
           if (newH > 0 && newH !== tab.lastHeight) {
-            this.remountEditor(tab, index, newH);
+            this.remountEditor(tab, newH);
           }
         });
         ro.observe(tab.vectorEditorNode);
@@ -657,7 +758,7 @@ class OveMultiView extends ItemView {
     }
   }
 
-  private remountEditor(tab: MultiViewTab, index: number, height: number): void {
+  private remountEditor(tab: MultiViewTab, height: number): void {
     const previousState = tab.editor?.getState();
     try {
       tab.editor?.close(); // unmounts AND removes vectorEditorNode from the DOM
@@ -665,15 +766,22 @@ class OveMultiView extends ItemView {
       // ignore -- node may already be gone
     }
     tab.pane.appendChild(tab.vectorEditorNode);
-    this.mountEditor(tab, index, height);
+    this.mountEditor(tab, height);
     if (previousState?.sequenceData) {
-      tab.editor?.updateEditor({ sequenceData: previousState.sequenceData, height });
+      // Preserve whatever the user toggled at runtime (readOnly, annotationVisibility),
+      // not just the config defaults mountEditor() just re-applied.
+      tab.editor?.updateEditor({
+        sequenceData: previousState.sequenceData,
+        readOnly: previousState.readOnly,
+        annotationVisibility: previousState.annotationVisibility,
+        height,
+      });
     }
   }
 
   // Reference = whatever tab is currently active; Query = typed into the modal above.
   private handleQuerySubmitted(queryName: string, querySeq: string): void {
-    const activeTab = this.tabs[this.currentActiveIndex];
+    const activeTab = this.currentActiveTab;
     if (!activeTab || !activeTab.editor) {
       new Notice("OVE: no active tab with a sequence loaded");
       return;
@@ -776,5 +884,29 @@ class OveSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           })
       );
+
+    containerEl.createEl("h3", { text: "Default view options" });
+    containerEl.createEl("p", {
+      text: "Which editor toggles start ON when a file or Multi View tab is opened.",
+      cls: "setting-item-description",
+    });
+
+    const toggleSetting = (key: keyof OveDefaultViewOptions, name: string, desc: string) => {
+      new Setting(containerEl)
+        .setName(name)
+        .setDesc(desc)
+        .addToggle((toggle) =>
+          toggle.setValue(this.plugin.settings.defaultViewOptions[key]).onChange(async (value) => {
+            this.plugin.settings.defaultViewOptions[key] = value;
+            await this.plugin.saveSettings();
+          })
+        );
+    };
+
+    toggleSetting("readOnly", "Read Only", "Start the editor in Read Only mode.");
+    toggleSetting("showCutSites", "Show Cut Sites", "Start with Show Cut Sites enabled.");
+    toggleSetting("showFeatures", "Show Features", "Start with Show Features enabled.");
+    toggleSetting("showPrimers", "Show Primers", "Start with Show Primers enabled.");
+    toggleSetting("showParts", "Show Parts", "Start with Show Parts enabled.");
   }
 }

@@ -2,6 +2,10 @@
   width: 100%;
   height: calc(100% - 44px); /* subtract save button height */
   background-color: white;
+  /* OVE isn't theme-aware and assumes a light background -- without this, Obsidian's
+     dark-theme text color cascades down into the OVE-mounted subtree and becomes
+     unreadable against OVE's own white background (e.g. the bottom status bar). */
+  color: #1e1e1e;
 }
 
 .ove-container > div {
@@ -30,4 +34,82 @@
 .ove-save-button:hover {
   background-color: #005a9e;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+}
+
+/* --- Multi View --- */
+
+/* Same reasoning as .ove-container above: OVE assumes a light background and doesn't
+   set its own text color everywhere, so it must be pinned regardless of Obsidian's
+   active theme. Used by both per-tab editor surfaces and the shared alignment view. */
+.ove-multiview-editor-surface {
+  background-color: white;
+  color: #1e1e1e;
+}
+
+.ove-toolbar-btn {
+  padding: 4px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.ove-toolbar-btn.active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.ove-toolbar-divider {
+  width: 1px;
+  align-self: stretch;
+  background: var(--background-modifier-border);
+  margin: 0 4px;
+}
+
+/* Tabs get their own look -- distinct from the toolbar buttons, distinct from each
+   other and from the tab bar's own background, with an unmistakable accent on
+   whichever tab is currently active. */
+.ove-tab-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-bottom: 3px solid transparent;
+  border-radius: 4px 4px 0 0;
+  background: var(--background-primary);
+  color: var(--text-normal);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ove-tab-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+.ove-tab-btn.active-tab {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-bottom-color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+.ove-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 160px;
+}
+
+.ove-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  line-height: 1;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.ove-tab-close:hover {
+  background: rgba(128, 128, 128, 0.4);
 }

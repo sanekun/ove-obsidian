@@ -1,0 +1,10 @@
+{
+  "id": "ove-obsidian",
+  "name": "OpenVectorEditor",
+  "version": "1.3.1",
+  "minAppVersion": "1.4.0",
+  "description": "View and edit .dna, .gb, .gbk, .fasta, .fa files with OpenVectorEditor",
+  "author": "sanekun",
+  "authorUrl": "https://github.com/sanekun/ove-vscode",
+  "isDesktopOnly": true
+}
