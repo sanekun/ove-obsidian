@@ -1,0 +1,33 @@
+.ove-container {
+  width: 100%;
+  height: calc(100% - 44px); /* subtract save button height */
+  background-color: white;
+}
+
+.ove-container > div {
+  height: 100%;
+}
+
+/* When no save button (e.g. .dna files) */
+.view-content:not(:has(.ove-save-button)) .ove-container {
+  height: 100%;
+}
+
+.ove-save-button {
+  display: inline-block;
+  padding: 8px 16px;
+  margin: 6px 8px;
+  background-color: #0078d4;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.ove-save-button:hover {
+  background-color: #005a9e;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+}

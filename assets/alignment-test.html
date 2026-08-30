@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>OVE Alignment Test</title>
+<link rel="stylesheet" type="text/css" href="ove.css" />
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; }
+  #tab-bar { display: flex; gap: 4px; background: #eee; padding: 6px 6px 0; }
+  #tab-bar button { padding: 6px 14px; border: 1px solid #ccc; border-bottom: none; background: #ddd; cursor: pointer; }
+  #tab-bar button.active { background: #fff; font-weight: 600; }
+  #panes { position: relative; height: calc(100% - 40px); }
+  /* OVE's own .veEditor CSS class is `flex-grow:1` with no explicit height -- it only
+     sizes correctly when every ancestor up to here is a flex column. This mirrors the
+     Obsidian plugin's own contentEl (display:flex;flex-direction:column) + .ove-container
+     (flex:1) structure, which is why that one already works. */
+  .pane { position: absolute; inset: 0; display: none; flex-direction: column; }
+  .pane.active { display: flex; }
+  .vector-editor { width: 100%; flex: 1; min-height: 0; }
+  .alignment-view { width: 100%; height: 35vh; flex-shrink: 0; border-top: 2px solid #ccc; }
+  #controls { position: fixed; top: 10px; right: 10px; z-index: 20000; display: flex; gap: 6px; }
+  #log { position: fixed; bottom: 0; left: 0; right: 0; max-height: 4vh; overflow: auto; background: #111; color: #0f0; font: 12px monospace; padding: 4px; }
+</style>
+</head>
+<body>
+  <div id="tab-bar"></div>
+  <div id="controls">
+    <button id="add-query-btn">Add Query Sequence</button>
+    <button id="toggle-alignment-btn">Hide Alignment Viewer</button>
+  </div>
+  <div id="panes"></div>
+  <div id="log"></div>
+
+  <!-- Load in-order: bioparser2 first, then the main OVE umd bundle -->
+  <script src="./bioparser2.umd.js"></script>
+  <script src="./index.umd.js"></script>
+
+  <script>
+    function log(msg) {
+      const el = document.getElementById("log");
+      el.textContent += msg + "\n";
+      el.scrollTop = el.scrollHeight;
+      console.log(msg);
+    }
+
+    log("bioParsers loaded: " + (typeof window.bioParsers));
+    log("createVectorEditor loaded: " + (typeof window.createVectorEditor));
+    log("createAlignmentView loaded: " + (typeof window.createAlignmentView));
+
+    // --- Demo "files" -- one per tab, each gets its own independent editor instance ---
+    const demoFiles = [
+      { name: "plasmidA.gb", sequence: "ATGGCTAGCTAGCTAGCTAGCTAGCATGC", circular: true },
+      { name: "plasmidB.gb", sequence: "TTTTAAAACCCCGGGGATATATATCGCG", circular: true },
+      { name: "fragment.fa", sequence: "GGGGCCCCTTTTAAAAGGGGCCCCTTTT", circular: false },
+    ];
+
+    // --- Tabs ---
+    // Each tab gets its OWN createVectorEditor instance mounted into its own pane, created
+    // once up front. Switching tabs only toggles which .pane has the "active" class (CSS
+    // display), it never destroys/recreates an editor -- this is the same "keep-alive"
+    // pattern used for the alignment-viewer toggle above, and is the pattern the Obsidian
+    // plugin needs to stop losing in-progress edits when switching Obsidian tabs.
+    const tabBar = document.getElementById("tab-bar");
+    const panesEl = document.getElementById("panes");
+    const editors = [];
+
+    demoFiles.forEach((file, i) => {
+      const tabBtn = document.createElement("button");
+      tabBtn.textContent = file.name;
+      tabBtn.dataset.index = i;
+      tabBar.appendChild(tabBtn);
+
+      const pane = document.createElement("div");
+      pane.className = "pane";
+      pane.dataset.index = i;
+
+      const vectorEditorNode = document.createElement("div");
+      vectorEditorNode.className = "vector-editor";
+      pane.appendChild(vectorEditorNode);
+
+      // Only the first tab also carries the alignment-view demo from before.
+      let alignmentViewNode = null;
+      if (i === 0) {
+        alignmentViewNode = document.createElement("div");
+        alignmentViewNode.className = "alignment-view";
+        pane.appendChild(alignmentViewNode);
+      }
+
+      panesEl.appendChild(pane);
+
+      // editor is created lazily on first activation (see activateTab) -- NOT here.
+      // Mounting createVectorEditor while its pane is still display:none gives it a
+      // 0x0 container, and its internal size-tracking (react-sizeme) never recovers
+      // from that even after a later resize event -- it just renders blank forever.
+      editors.push({ file, pane, tabBtn, vectorEditorNode, alignmentViewNode, editor: null });
+    });
+
+    let currentActiveIndex = 0;
+
+    function activateTab(index) {
+      currentActiveIndex = index;
+      editors.forEach((e, i) => {
+        e.pane.classList.toggle("active", i === index);
+        e.tabBtn.classList.toggle("active", i === index);
+      });
+
+      const entry = editors[index];
+      if (!entry.editor) {
+        mountEditor(entry, index);
+      }
+      log("Switched to tab: " + demoFiles[index].name);
+    }
+
+    // IMPORTANT: OVE's own height calculation (inside index.umd.js) does
+    // `document.querySelector(".veEditor")` -- the FIRST such element anywhere in the
+    // document, not "this" instance -- and reads ITS parentNode.clientHeight. With
+    // multiple editor instances on one page, every instance after the first ends up
+    // measuring off tab 0's node, which reports 0 whenever tab 0 is display:none.
+    // That's a library bug we can't fix, but passing an explicit `height` prop (in px)
+    // short-circuits that lookup entirely (see the
+    // `if (_height) height2 = Math.max(minHeight, _height)` in the bundle).
+    //
+    // The catch: that `height` prop is only read once, at the initial mount -- later
+    // calling editor.updateEditor({height}) dispatches to redux fine (state updates)
+    // but the rendered .veEditor never visually resizes, because this specific prop
+    // isn't wired reactively. So to actually reflect a new height, we have to fully
+    // close() (unmount + remove node) and re-createVectorEditor() with the new height.
+    // Sequence content itself lives in redux keyed by editorName, so it survives the
+    // remount -- only transient UI-local state (e.g. exact scroll position) may reset.
+    function mountEditor(entry, index, height) {
+      const h = height ?? entry.vectorEditorNode.clientHeight;
+      try {
+        entry.editor = window.createVectorEditor(entry.vectorEditorNode, {
+          withPreviewMode: false,
+          editorName: "editor-" + index,
+          showMenuBar: true,
+          height: h,
+        });
+        entry.editor.updateEditor({
+          sequenceData: {
+            sequence: entry.file.sequence,
+            circular: entry.file.circular,
+            name: entry.file.name,
+            features: [],
+          },
+          panelsShown: [[{ id: "sequence", name: "Sequence Map", active: true }]],
+          height: h,
+        });
+        entry.lastHeight = h;
+        log(`Tab "${entry.file.name}" editor (re)rendered OK (height=${h})`);
+
+        if (!entry.resizeObserver) {
+          const ro = new ResizeObserver(() => {
+            const newH = entry.vectorEditorNode.clientHeight;
+            // Ignore 0 (container temporarily hidden) and no-op if unchanged, to
+            // avoid pointless/looping remounts.
+            if (newH > 0 && newH !== entry.lastHeight) {
+              remountEditor(entry, index, newH);
+            }
+          });
+          ro.observe(entry.vectorEditorNode);
+          entry.resizeObserver = ro;
+        }
+      } catch (e) {
+        log(`Tab "${entry.file.name}" editor ERROR: ` + e.message);
+      }
+    }
+
+    function remountEditor(entry, index, height) {
+      const previousState = entry.editor && entry.editor.getState();
+      try {
+        entry.editor.close(); // unmounts AND removes vectorEditorNode from the DOM
+      } catch (e) {
+        // ignore -- node may already be gone
+      }
+      // close() detached vectorEditorNode; put it back where it was (before the
+      // alignment-view sibling for tab 0, or just appended for the others).
+      entry.pane.insertBefore(entry.vectorEditorNode, entry.alignmentViewNode || null);
+      mountEditor(entry, index, height);
+      // Restore anything the user may have changed since original mount (e.g. a
+      // renamed sequence) -- redux keeps it under the same editorName, but push it
+      // explicitly too since we skip that above for a fresh mountEditor() call.
+      if (previousState && previousState.sequenceData) {
+        entry.editor.updateEditor({ sequenceData: previousState.sequenceData, height });
+      }
+    }
+
+    tabBar.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button");
+      if (!btn) return;
+      activateTab(Number(btn.dataset.index));
+    });
+
+    activateTab(0);
+
+    // --- Keep tab labels in sync with the sequence name ---
+    // createVectorEditor's returned object only exposes updateEditor()/getState()/close()
+    // -- no onChange/subscribe callback -- so there's no event to hook into when the user
+    // renames the sequence from inside the editor's own UI (e.g. the Properties panel).
+    // Poll each mounted editor's state instead and update the tab label if it changed.
+    setInterval(() => {
+      editors.forEach((e) => {
+        if (!e.editor) return;
+        const name = e.editor.getState()?.sequenceData?.name;
+        if (name && e.tabBtn.textContent !== name) {
+          e.tabBtn.textContent = name;
+        }
+      });
+    }, 800);
+
+    // --- Needleman-Wunsch (global pairwise alignment) ---
+    // OVE itself has no alignment ALGORITHM, only an alignment VIEWER (createAlignmentView
+    // just displays whatever gapped tracks you hand it -- see the "bring your own alignment"
+    // section of its docs). There's no browser-ready (UMD/ESM, no-bundler) JS alignment
+    // library, so this is a small standard implementation, dependency-free.
+    function needlemanWunsch(a, b, { match = 1, mismatch = -1, gap = -2 } = {}) {
+      const n = a.length, m = b.length;
+      const score = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+      for (let i = 0; i <= n; i++) score[i][0] = i * gap;
+      for (let j = 0; j <= m; j++) score[0][j] = j * gap;
+      for (let i = 1; i <= n; i++) {
+        for (let j = 1; j <= m; j++) {
+          const diag = score[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? match : mismatch);
+          const up = score[i - 1][j] + gap;
+          const left = score[i][j - 1] + gap;
+          score[i][j] = Math.max(diag, up, left);
+        }
+      }
+      let i = n, j = m, alignedA = "", alignedB = "";
+      while (i > 0 || j > 0) {
+        if (i > 0 && j > 0 && score[i][j] === score[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? match : mismatch)) {
+          alignedA = a[i - 1] + alignedA; alignedB = b[j - 1] + alignedB; i--; j--;
+        } else if (i > 0 && score[i][j] === score[i - 1][j] + gap) {
+          alignedA = a[i - 1] + alignedA; alignedB = "-" + alignedB; i--;
+        } else {
+          alignedA = "-" + alignedA; alignedB = b[j - 1] + alignedB; j--;
+        }
+      }
+      return { alignedA, alignedB, score: score[n][m] };
+    }
+
+    const COMPLEMENT = { A: "T", T: "A", G: "C", C: "G" };
+    function reverseComplement(seq) {
+      let out = "";
+      for (let i = seq.length - 1; i >= 0; i--) out += COMPLEMENT[seq[i]] || seq[i];
+      return out;
+    }
+
+    // --- Smith-Waterman (local pairwise alignment) ---
+    // Unlike NW, this finds the best-scoring LOCAL region instead of forcing the
+    // whole sequence to align end-to-end -- the right choice when the query is only
+    // expected to match a subregion of the reference (e.g. a fragment inside a plasmid),
+    // rather than the two being roughly the same sequence start-to-finish.
+    function smithWaterman(a, b, { match = 2, mismatch = -1, gap = -2 } = {}) {
+      const n = a.length, m = b.length;
+      const score = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+      let maxScore = 0, maxI = 0, maxJ = 0;
+      for (let i = 1; i <= n; i++) {
+        for (let j = 1; j <= m; j++) {
+          const diag = score[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? match : mismatch);
+          const up = score[i - 1][j] + gap;
+          const left = score[i][j - 1] + gap;
+          score[i][j] = Math.max(0, diag, up, left);
+          if (score[i][j] > maxScore) { maxScore = score[i][j]; maxI = i; maxJ = j; }
+        }
+      }
+      let i = maxI, j = maxJ, alignedA = "", alignedB = "";
+      while (i > 0 && j > 0 && score[i][j] > 0) {
+        if (score[i][j] === score[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? match : mismatch)) {
+          alignedA = a[i - 1] + alignedA; alignedB = b[j - 1] + alignedB; i--; j--;
+        } else if (score[i][j] === score[i - 1][j] + gap) {
+          alignedA = a[i - 1] + alignedA; alignedB = "-" + alignedB; i--;
+        } else {
+          alignedA = "-" + alignedA; alignedB = b[j - 1] + alignedB; j--;
+        }
+      }
+      // 0-indexed, inclusive [start, end] range of the local match within each raw sequence.
+      return { alignedA, alignedB, score: maxScore, aStart: i, aEnd: maxI - 1, bStart: j, bEnd: maxJ - 1 };
+    }
+
+    // --- Alignment view (lives inside tab 0's pane) ---
+    // IMPORTANT: don't pass `pairwiseAlignments: []` here. The library's reducer only
+    // checks `if (payloadToUse.pairwiseAlignments)` -- an empty array is truthy in JS,
+    // so it enters that branch and unconditionally does `pairwiseAlignments[0][0]...`,
+    // which throws on an empty array. Omitting the key entirely (undefined, falsy)
+    // skips that branch safely; the first real "Add Query Sequence" submission is what
+    // populates it via updateAlignment().
+    let alignment;
+    try {
+      alignment = window.createAlignmentView(editors[0].alignmentViewNode, {
+        id: "test-alignment",
+      });
+      log("Alignment view created OK: " + typeof alignment);
+    } catch (e) {
+      log("Alignment view ERROR: " + e.message);
+      log(e.stack);
+    }
+
+    // --- Reference = whatever tab is currently active; Query = typed into a sub-window ---
+    // Called by the popup window (see below) once the user submits it.
+    window.handleQuerySubmitted = function (queryName, querySeq) {
+      const activeEntry = editors[currentActiveIndex];
+      const refState = activeEntry.editor && activeEntry.editor.getState();
+      const refSeqRaw = refState && refState.sequenceData && refState.sequenceData.sequence;
+      const refName = (refState && refState.sequenceData && refState.sequenceData.name) || activeEntry.file.name;
+
+      if (!refSeqRaw) {
+        log("Align ERROR: active tab has no sequence loaded yet");
+        return;
+      }
+      // GenBank files commonly store the sequence with mixed case (lowercase backbone,
+      // uppercase CDS regions) -- the query textarea forces uppercase, so without also
+      // uppercasing the reference here, every lowercase reference position would compare
+      // as a mismatch against the uppercase query even on an exact copy-paste. Confirmed
+      // this was producing garbled, wrong-location "matches" for anything outside an
+      // already-uppercase reference region.
+      const refSeq = refSeqRaw.toUpperCase();
+      if (!querySeq) {
+        log("Align ERROR: query sequence must be non-empty A/T/G/C");
+        return;
+      }
+
+      // Try both strands -- a fragment copied off the reverse strand of the reference
+      // will never align cleanly forward-only, and will look like a messy, gap-riddled
+      // false match instead of an outright failure, which is misleading.
+      //
+      // NOTE: the library has its own strand:-1 handling (it reverse-complements the
+      // track internally and remaps matchStart/matchEnd), but that remapping looked
+      // asymmetric/fragile reading the bundle source and isn't worth the risk of
+      // getting subtly wrong. Simpler and equally correct: when the reverse strand
+      // wins, just use the reverse-complemented string as this track's own
+      // sequenceData/alignmentData directly -- matchStart/matchEnd from
+      // smithWaterman() are already relative to that (revComp) string, no remapping
+      // needed at all.
+      const revCompSeq = reverseComplement(querySeq);
+      const forward = smithWaterman(refSeq, querySeq);
+      const reverse = smithWaterman(refSeq, revCompSeq);
+      const isReverse = reverse.score > forward.score;
+      const best = isReverse ? reverse : forward;
+      const queryForDisplay = isReverse ? revCompSeq : querySeq;
+      const { alignedA, alignedB, score, aStart, aEnd, bStart, bEnd } = best;
+
+      if (score === 0) {
+        log(`Align: no local match found between "${refName}" and "${queryName}" (score=0, tried both strands)`);
+        return;
+      }
+      log(
+        `Aligned "${refName}" (active tab, match ${aStart}-${aEnd}) vs "${queryName}" ` +
+        `(match ${bStart}-${bEnd}, ${isReverse ? "reverse strand" : "forward strand"}), score=${score}, matched length=${alignedA.length}:`
+      );
+      log(alignedA);
+      log(alignedB);
+
+      // Only the matched CORE (with internal gaps) + matchStart/matchEnd is needed --
+      // the library reconstructs full-length tracks from these, padding with each
+      // sequence's own unmatched flanks and with "-" outside the matched region.
+      const pairwiseAlignments = [
+        [
+          {
+            sequenceData: { sequence: refSeq, name: refName, features: [] },
+            alignmentData: { sequence: alignedA, name: refName, matchStart: aStart, matchEnd: aEnd },
+          },
+          {
+            sequenceData: {
+              sequence: queryForDisplay,
+              name: queryName + (isReverse ? " (revcomp)" : ""),
+              features: [],
+            },
+            alignmentData: {
+              sequence: alignedB,
+              name: queryName + (isReverse ? " (revcomp)" : ""),
+              matchStart: bStart,
+              matchEnd: bEnd,
+            },
+          },
+        ],
+      ];
+
+      try {
+        alignment.updateAlignment({ id: "test-alignment", pairwiseAlignments });
+        log("Alignment view updated with computed alignment");
+      } catch (e) {
+        log("Alignment update ERROR: " + e.message);
+      }
+    };
+
+    // Opens a genuine sub-window (window.open, same-origin since it's built with
+    // document.write rather than a data: URL) with its own small form. On submit it
+    // calls back into window.handleQuerySubmitted() on this (opener) window directly --
+    // no postMessage needed since same-origin.
+    document.getElementById("add-query-btn").addEventListener("click", () => {
+      const popup = window.open("", "ove-add-query", "width=420,height=300");
+      popup.document.write(`
+        <!doctype html>
+        <html>
+        <head><meta charset="utf-8" /><title>Add Query Sequence</title></head>
+        <body style="font:14px sans-serif;padding:12px;">
+          <div>Query name</div>
+          <input id="q-name" placeholder="query" style="width:100%;margin-bottom:8px;" />
+          <div>Query sequence (raw, unaligned, any length)</div>
+          <textarea id="q-seq" style="width:100%;height:120px;" placeholder="ATGC..."></textarea>
+          <div style="margin-top:8px;">
+            <button id="q-submit">Align &amp; Show</button>
+          </div>
+          <script>
+            document.getElementById("q-submit").addEventListener("click", () => {
+              const name = document.getElementById("q-name").value.trim() || "query";
+              const seq = document.getElementById("q-seq").value.trim().toUpperCase().replace(/[^ATGC]/g, "");
+              window.opener.handleQuerySubmitted(name, seq);
+              window.close();
+            });
+          <\/script>
+        </body>
+        </html>
+      `);
+      popup.document.close();
+    });
+
+    // --- Toggle the alignment viewer on/off (tab 0 only) ---
+    // No manual height juggling needed anymore: .vector-editor is flex:1 inside a flex
+    // column pane, so hiding/showing the flex-shrink:0 alignment-view sibling
+    // automatically gives/reclaims its space.
+    const alignmentViewEl = editors[0].alignmentViewNode;
+    const toggleBtn = document.getElementById("toggle-alignment-btn");
+    let alignmentVisible = true;
+    toggleBtn.addEventListener("click", () => {
+      alignmentVisible = !alignmentVisible;
+      alignmentViewEl.style.display = alignmentVisible ? "" : "none";
+      toggleBtn.textContent = alignmentVisible ? "Hide Alignment Viewer" : "Show Alignment Viewer";
+      log("Alignment viewer " + (alignmentVisible ? "shown" : "hidden"));
+    });
+  </script>
+</body>
+</html>

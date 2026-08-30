@@ -8,9 +8,11 @@ Immigrated by [ove-vscode](https://github.com/sanekun/ove-vscode) with Claude.
 
 ![ove-obsidian](ove-obsidian.png)
 
+![multiview](ove-obsidian_multiview.png)
+
 ## Installation
 
-Copy `main.js`, `styles.css`, and `manifest.json` to your vault plugin folder:
+Copy `build/1.3.0` to your vault plugin folder:
 
 ```
 <vault>/.obsidian/plugins/ove-obsidian/
@@ -20,21 +22,26 @@ Enable **OVE Obsidian** in Settings → Community plugins.
 
 ## Features
 
-- Support `.dna`, `.fa`, `.fasta`, `.gb`, `.gbk` format
+- Support `.dna`, `.fa`, `.fasta`, `.gb`, `.gbk` format read and write support
 - Select DNA file → automatically opens in OpenVectorEditor
 - Save file with custom button (not support `.dna`)
 - Configurable default view type: `sequence`, `circular`, or `split`
+- **OVE Multi View** — a separate view for working with several sequences at once (see below)
 
-## Known Issues
+## OVE Multi View
 
-- `.dna` (SnapGene) files are read-only — binary format cannot be saved back
+Run the **Open OVE Multi View** command (Cmd/Ctrl+P) to open a dedicated tab that can hold several sequences at the same time, each as an independent, state-preserving internal tab — switching between them doesn't reset in-progress work. This is fully separate from the normal "open a file → OVE view" behavior above, which is unchanged.
+
+- Click **+** in the tab bar to pick any vault `.dna`/`.gb`/`.gbk`/`.fasta`/`.fa` file and add it as a tab
+- **Add Query Sequence** aligns a pasted sequence against whichever tab is currently active, using local (Smith-Waterman) alignment — it checks both strands and is case-insensitive, and shows the result in the built-in alignment viewer
+- Note: tabs in Multi View are view-only — there's no Save button here (use the regular single-file view to edit and save)
+
 
 ## Release Notes
 
 refer to [Changelog](CHANGELOG.md)
 
-### 1.2.0
+### 1.3.0
 
-- Port from ove-vscode to Obsidian plugin
-- Lazy load UMD scripts on first file open
-- Add settings tab for default view type
+- Add local pairwise alignment
+- Add Multi View pannel
